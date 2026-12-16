@@ -11,7 +11,7 @@ path = "lib.rs"
 
 [[bin]]
 name = "celld"
-path = "main.rs"
+path = "bin.rs"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"

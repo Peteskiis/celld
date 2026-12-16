@@ -8,6 +8,12 @@
 //! `celld_logic::on_event`. Adapter futures never borrow core state; they send
 //! versioned completion events back through its mailbox.
 
+extern crate self as celld;
+
+#[path = "main.rs"]
+mod process;
+pub use process::run;
+
 mod tokio_select;
 #[doc(hidden)]
 pub use tokio_select::__asyncrt_select_support;

@@ -46,14 +46,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot, watch};
 
-// glibc's malloc serializes its arenas behind futexes, and under load the
-// sixteen worker threads spent up to half a millisecond blocked per
-// acquisition. On a 16-core host jemalloc measured 20% more hello-world
-// throughput than glibc (mimalloc 11%), and returned the ~7% of the machine
-// that arena-lock sleeps reported as idle.
-#[global_allocator]
-static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
 /// Let an admitted HTTP request finish, then close the transport even when a
 /// response stream or a client keep-alive does not settle. The semantic drain
 /// continues after this bound, so durability and resident activity still use
@@ -3439,7 +3431,9 @@ const DEFAULT_REBALANCE_BATCH_CELLS: usize = 32;
 /// The walk is O(cached cells), so keep it off the hot maintenance cadence.
 const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn main() -> anyhow::Result<()> {
+/// Run the node or CLI selected by the process arguments.
+/// Call once from a synchronous main. This owns V8, Tokio, logging and signals.
+pub fn run() -> anyhow::Result<()> {
     celld::env_vars::validate()?;
     // Parse the telemetry group once, before any command or runtime work.
     // Its specialized values share the strict scalar parsers in env_vars.
