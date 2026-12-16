@@ -9,11 +9,9 @@
 //! whose windowed append-latency tail exceeds
 //! `max(absolute budget, k x sibling median)` sustained for a short
 //! window, or whose single append has been outstanding past a hard
-//! backstop. Flapping is bounded by rate-capping reconfigurations, not by
-//! excluding the evicted member: slowness is transient and the latency rule
-//! can judge it again. A member that cannot serve appends at all is a
-//! different case and does sit out a term, because no latency verdict can
-//! see it.
+//! backstop. Rate-limit swaps for transient slowness. After a stalled
+//! append, require lease progress before recruiting that follower again.
+//! Only a protocol rejection triggers the long incapability quarantine.
 //! The executor feeds observations and performs the swap; nothing here
 //! performs I/O or reads a clock.
 
@@ -161,6 +159,16 @@ pub struct FollowerHealth {
     members: BTreeMap<NodeId, MemberHealth>,
     quarantined_until: BTreeMap<NodeId, u64>,
     last_swap_ms: Option<u64>,
+    // Bounded to the last backstop eviction, across ensemble resets.
+    stalled: Option<StalledEndpoint>,
+}
+
+// A new process can inherit a stalled address with a fresh node ID.
+// Only compare renewals within a single process identity.
+#[derive(Debug, Clone)]
+struct StalledEndpoint {
+    addr: String,
+    observed: Option<(NodeId, u64)>,
 }
 
 impl FollowerHealth {
@@ -274,32 +282,46 @@ impl FollowerHealth {
         }
     }
 
-    /// Record the eviction and stamp the swap for the rate cap. A gray
-    /// member is NOT quarantined.
-    ///
-    /// Slowness is transient and re-measurable, so excluding a member by a
-    /// clock decides in advance something the latency rule can decide again
-    /// on evidence. In-sync replica sets do not do it either: a lagging Kafka
-    /// replica rejoins its ISR as soon as it catches up, and the lag rule is
-    /// the whole membership test.
-    ///
-    /// It also cost us. An ensemble is at most two followers and a fleet
-    /// smaller than four nodes has no spare, so quarantining the evicted
-    /// member left nothing to recruit and every acknowledgement fell to the
-    /// bucket for the whole term. A measured A/B that varied only this term
-    /// on one three-node fleet read 906 ms at 300 s against 22 ms at 5 s,
-    /// with identical eviction counts in both arms: the evictions came from
-    /// load, and only the recovery differed.
-    ///
-    /// `min_swap_interval_ms` remains the anti-flap bound, and it is the one
-    /// that belongs here — it limits how often the ensemble may change, which
-    /// is the cost being avoided, rather than pre-judging which member is
-    /// fit. Incapability still quarantines: see `append_incapable`, whose
-    /// member cannot be judged by the latency rule at all.
-    pub fn evicted(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
-        let _ = policy;
-        self.members.remove(member);
+    /// A slow completion still proves progress. An outstanding append at
+    /// the backstop can mean a frozen process with a still-valid lease.
+    pub fn evicted(&mut self, policy: &EvictionPolicy, member: &str, addr: &str, now_ms: u64) {
+        let pending = self
+            .members
+            .remove(member)
+            .and_then(|m| m.outstanding_since);
+        if pending.is_some_and(|start| now_ms.saturating_sub(start) >= policy.backstop_ms) {
+            self.stalled = Some(StalledEndpoint {
+                addr: addr.to_owned(),
+                observed: None,
+            });
+        }
         self.last_swap_ms = Some(now_ms);
+    }
+
+    /// Compare lease expiries from the same peer, never against our
+    /// monotonic clock. A renewed lease ends the hold immediately. The
+    /// first post-eviction listing alone cannot distinguish a live process
+    /// from one which stopped before its last lease expired.
+    pub fn can_recruit(&mut self, node: &str, addr: &str, expires_ms: u64, now_ms: u64) -> bool {
+        if self.quarantined(node, now_ms) {
+            return false;
+        }
+        let Some(stalled) = self.stalled.as_mut().filter(|s| s.addr == addr) else {
+            return true;
+        };
+        match &stalled.observed {
+            Some((id, expiry)) if id == node => {
+                if expires_ms <= *expiry {
+                    return false;
+                }
+                self.stalled = None;
+            }
+            _ => {
+                stalled.observed = Some((node.to_owned(), expires_ms));
+                return false;
+            }
+        }
+        true
     }
 
     /// The member answered an append with a protocol-level rejection a
