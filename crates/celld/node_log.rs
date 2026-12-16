@@ -4599,7 +4599,8 @@ impl NodeLogManager {
         if !health.swap_allowed(&self.policy, now) {
             return false;
         }
-        for member in &members {
+        for follower in &shipper.members {
+            let member = &follower.node;
             if health.verdict(&self.policy, member, &members, now)
                 == celld_logic::log_evict::Verdict::Evict
             {
@@ -4607,7 +4608,7 @@ impl NodeLogManager {
                 // ledger at the same instant: the eviction path is rare,
                 // and the decision entry stays the one the DST drives.
                 let (_, detail) = health.verdict_detailed(&self.policy, member, &members, now);
-                health.evicted(&self.policy, member, now);
+                health.evicted(&self.policy, member, &follower.addr, now);
                 drop(health);
                 // The evidence, not just the sentence: which rule, and the
                 // numbers it saw. Reconstructing this after the fact from
@@ -5722,10 +5723,12 @@ impl NodeLogManager {
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
             .filter(|peer| !peer.draining)
             .filter(|peer| {
-                self.health
-                    .lock()
-                    .unwrap()
-                    .can_recruit(&peer.node, peer.expires_ms, mono)
+                self.health.lock().unwrap().can_recruit(
+                    &peer.node,
+                    &peer.addr,
+                    peer.expires_ms,
+                    mono,
+                )
             })
             // Replication factor and the in-sync floor are separate numbers:
             // recruit to the target, serve on one.

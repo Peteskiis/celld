@@ -160,7 +160,15 @@ pub struct FollowerHealth {
     quarantined_until: BTreeMap<NodeId, u64>,
     last_swap_ms: Option<u64>,
     // Bounded to the last backstop eviction, across ensemble resets.
-    stalled: Option<(NodeId, Option<u64>)>,
+    stalled: Option<StalledEndpoint>,
+}
+
+// A new process can inherit a stalled address with a fresh node ID.
+// Only compare renewals within a single process identity.
+#[derive(Debug, Clone)]
+struct StalledEndpoint {
+    addr: String,
+    observed: Option<(NodeId, u64)>,
 }
 
 impl FollowerHealth {
@@ -276,13 +284,16 @@ impl FollowerHealth {
 
     /// A slow completion still proves progress. An outstanding append at
     /// the backstop can mean a frozen process with a still-valid lease.
-    pub fn evicted(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
+    pub fn evicted(&mut self, policy: &EvictionPolicy, member: &str, addr: &str, now_ms: u64) {
         let pending = self
             .members
             .remove(member)
             .and_then(|m| m.outstanding_since);
         if pending.is_some_and(|start| now_ms.saturating_sub(start) >= policy.backstop_ms) {
-            self.stalled = Some((member.to_owned(), None));
+            self.stalled = Some(StalledEndpoint {
+                addr: addr.to_owned(),
+                observed: None,
+            });
         }
         self.last_swap_ms = Some(now_ms);
     }
@@ -291,16 +302,23 @@ impl FollowerHealth {
     /// monotonic clock. A renewed lease ends the hold immediately. The
     /// first post-eviction listing alone cannot distinguish a live process
     /// from one which stopped before its last lease expired.
-    pub fn can_recruit(&mut self, node: &str, expires_ms: u64, now_ms: u64) -> bool {
+    pub fn can_recruit(&mut self, node: &str, addr: &str, expires_ms: u64, now_ms: u64) -> bool {
         if self.quarantined(node, now_ms) {
             return false;
         }
-        if let Some((stalled, observed)) = &mut self.stalled {
-            if stalled == node {
-                if expires_ms <= *observed.get_or_insert(expires_ms) {
+        let Some(stalled) = self.stalled.as_mut().filter(|s| s.addr == addr) else {
+            return true;
+        };
+        match &stalled.observed {
+            Some((id, expiry)) if id == node => {
+                if expires_ms <= *expiry {
                     return false;
                 }
                 self.stalled = None;
+            }
+            _ => {
+                stalled.observed = Some((node.to_owned(), expires_ms));
+                return false;
             }
         }
         true
