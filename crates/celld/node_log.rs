@@ -5720,11 +5720,13 @@ impl NodeLogManager {
         let members: Vec<Member> = peers
             .into_iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
-            // Only a follower that cannot serve appends at all sits out a
-            // term. A gray one is recruitable again at once, because the
-            // latency rule can judge it again and the swap rate cap is what
-            // bounds flapping.
-            .filter(|peer| !self.health.lock().unwrap().quarantined(&peer.node, mono))
+            .filter(|peer| !peer.draining)
+            .filter(|peer| {
+                self.health
+                    .lock()
+                    .unwrap()
+                    .can_recruit(&peer.node, peer.expires_ms, mono)
+            })
             // Replication factor and the in-sync floor are separate numbers:
             // recruit to the target, serve on one.
             .take(RECRUIT_FOLLOWERS)
