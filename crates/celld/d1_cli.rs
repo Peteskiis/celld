@@ -81,7 +81,11 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
         print_help();
         return Ok(());
     };
-    let project = crate::deploy::read_d1_project(command.project)?;
+    let project = if command.local {
+        crate::deploy::read_d1_config(crate::dev::resolve_config(command.project)?)?
+    } else {
+        crate::deploy::read_d1_project(command.project)?
+    };
     // The declaration, not just the name: `migrations_dir` belongs to the
     // binding, so the directory has to come from the database the command
     // names or one database's migrations reach another.
@@ -478,6 +482,8 @@ impl Command {
             let mut value = |flag: &str| {
                 arguments
                     .next()
+                    // A missing value must never consume the local-only guard.
+                    .filter(|value| value != "--local")
                     .ok_or_else(|| anyhow!("{flag} requires a value"))
             };
             match argument.as_str() {
@@ -597,4 +603,42 @@ fn local_d1_refuses_explicit_fleet_settings() {
     ] {
         assert!(parse(&format!("{local} {flags}")).is_err());
     }
+}
+
+#[test]
+fn missing_value_cannot_swallow_local() {
+    for flag in ["--command", "--file", "--bucket", "--endpoint", "--region"] {
+        let args = [
+            "execute",
+            "guestbook",
+            flag,
+            "--local",
+            "--command",
+            "SELECT 1",
+        ];
+        assert!(Command::parse(args.into_iter().map(String::from).collect()).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_migrations_follow_the_dev_config() -> anyhow::Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    for name in ["link", "real"] {
+        let migrations = dir.path().join(name).join("migrations");
+        fs::create_dir_all(&migrations)?;
+        fs::write(migrations.join(format!("0001_{name}.sql")), "SELECT 1;")?;
+    }
+    let config = dir.path().join("real/wrangler.json");
+    fs::write(
+        &config,
+        r#"{"name":"worker","d1_databases":[{"binding":"DB","database_name":"guestbook"}]}"#,
+    )?;
+    let link = dir.path().join("link/wrangler.json");
+    std::os::unix::fs::symlink(config, &link)?;
+    let project = crate::deploy::read_d1_config(crate::dev::resolve_config(Some(link))?)?;
+    let migrations = read_migrations(&project.databases[0].migrations_dir)?;
+    assert_eq!(migrations[0].name, "0001_real.sql");
+    Ok(())
 }

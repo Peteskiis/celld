@@ -35,8 +35,14 @@ pub fn open_local_bucket(database: &Path) -> anyhow::Result<Bucket> {
 const STORE_FILE: &str = "objects.sqlite3";
 
 #[allow(clippy::disallowed_methods)] // Resolve the same project as the dev supervisor.
+pub(crate) fn resolve_config(project: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let config = deploy::resolve_config(project)?;
+    std::fs::canonicalize(&config)
+        .with_context(|| format!("resolve Wrangler config {}", config.display()))
+}
+
+#[allow(clippy::disallowed_methods)] // This is the local supervisor’s host path.
 pub(crate) fn running_bucket(config: &Path) -> anyhow::Result<Bucket> {
-    let config = std::fs::canonicalize(config)?;
     let project = config.parent().context("missing project directory")?;
     let database = DevState::for_project(project).path().join(STORE_FILE);
     if !database.is_file() {
@@ -428,9 +434,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
         print_help()?;
         return Ok(());
     };
-    let config = deploy::resolve_config(options.project)?;
-    let config = std::fs::canonicalize(&config)
-        .with_context(|| format!("resolve Wrangler config {}", config.display()))?;
+    let config = resolve_config(options.project)?;
     let project = config
         .parent()
         .context("the Wrangler config has no project directory")?;

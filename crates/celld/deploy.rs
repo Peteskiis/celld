@@ -1153,7 +1153,10 @@ pub struct D1Declaration {
 /// but it does not bundle: `celld d1` acts on a database that is already
 /// deployed, and a project that fails to build must still be migratable.
 pub fn read_d1_project(given: Option<PathBuf>) -> anyhow::Result<D1Project> {
-    let path = resolve_config(given)?;
+    read_d1_config(resolve_config(given)?)
+}
+
+pub(crate) fn read_d1_config(path: PathBuf) -> anyhow::Result<D1Project> {
     let root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let source =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
