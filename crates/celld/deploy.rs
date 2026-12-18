@@ -42,6 +42,8 @@ mod python;
 const SUPPORTED_KEYS: &[&str] = &[
     "$schema",
     "name",
+    "workers_dev",
+    "preview_urls",
     "main",
     "compatibility_date",
     "compatibility_flags",
@@ -1126,6 +1128,7 @@ async fn put_pointer(bucket: &Bucket, key: &str, body: Vec<u8>) -> anyhow::Resul
 /// What `celld d1` needs out of a project: the declared databases, so a name
 /// the project never declared fails here instead of creating an empty one.
 pub struct D1Project {
+    pub config: PathBuf,
     /// One entry per declaration, in config order.
     pub databases: Vec<D1Declaration>,
 }
@@ -1150,7 +1153,10 @@ pub struct D1Declaration {
 /// but it does not bundle: `celld d1` acts on a database that is already
 /// deployed, and a project that fails to build must still be migratable.
 pub fn read_d1_project(given: Option<PathBuf>) -> anyhow::Result<D1Project> {
-    let path = resolve_config(given)?;
+    read_d1_config(resolve_config(given)?)
+}
+
+pub(crate) fn read_d1_config(path: PathBuf) -> anyhow::Result<D1Project> {
     let root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let source =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
@@ -1254,7 +1260,10 @@ pub fn read_d1_project(given: Option<PathBuf>) -> anyhow::Result<D1Project> {
         }
         unique.push(declaration);
     }
-    Ok(D1Project { databases: unique })
+    Ok(D1Project {
+        config: path,
+        databases: unique,
+    })
 }
 
 /// A path may name the config itself or the directory holding it; with no
@@ -1292,6 +1301,15 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
     let object = config
         .as_object()
         .ok_or_else(|| anyhow!("{} is not a JSON object", path.display()))?;
+
+    // Celld never publishes a workers.dev hostname or a preview URL.
+    for key in ["workers_dev", "preview_urls"] {
+        if let Some(value) = object.get(key) {
+            if value != &Value::Bool(false) {
+                bail!("celld only supports `{key}` set to false");
+            }
+        }
+    }
 
     let unsupported = object
         .keys()
@@ -3040,4 +3058,26 @@ fn strip_jsonc(source: &str) -> String {
 #[cfg(all(test, celld_internal_tests))]
 mod deploy_contract {
     include!(env!("CELLD_INTERNAL_DEPLOY_TESTS"));
+}
+
+#[test]
+fn only_disabled_cloudflare_urls_are_supported() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("wrangler.json");
+    std::fs::write(dir.path().join("index.js"), "export default {}")?;
+    for key in ["workers_dev", "preview_urls"] {
+        for value in [json!(false), json!(true), json!("false"), Value::Null] {
+            let config = json!({"name":"example","main":"index.js","compatibility_date":"2026-01-01",(key):value});
+            std::fs::write(&path, config.to_string())?;
+            let result = read_project(&path, dir.path(), &VarOverrides::None);
+            if value == false {
+                result?;
+            } else {
+                assert!(result
+                    .err()
+                    .is_some_and(|err| err.to_string().contains(key)));
+            }
+        }
+    }
+    Ok(())
 }

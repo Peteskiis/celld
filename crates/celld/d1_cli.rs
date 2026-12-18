@@ -28,7 +28,7 @@ use crate::cli_options::FleetFlags;
 use crate::cli_options::FLEET_HELP;
 use crate::cli_output::{align, Format, Output, Record};
 use crate::note;
-use crate::operator_cell::{Fleet, Reachable, Subject};
+use crate::operator_cell::{Reachable, Subject};
 use std::borrow::Cow;
 
 /// One row of a `d1 execute` result set.
@@ -81,7 +81,11 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
         print_help();
         return Ok(());
     };
-    let project = crate::deploy::read_d1_project(command.project.clone())?;
+    let project = if command.local {
+        crate::deploy::read_d1_config(crate::dev::resolve_config(command.project)?)?
+    } else {
+        crate::deploy::read_d1_project(command.project)?
+    };
     // The declaration, not just the name: `migrations_dir` belongs to the
     // binding, so the directory has to come from the database the command
     // names or one database's migrations reach another.
@@ -106,14 +110,19 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             )
         })?;
     let scope = crate::js::d1_cell_scope(&declaration.database_identity);
-    let storage = command.fleet.clone().resolve("celld d1")?;
-    let database = Reachable::open(
-        Fleet {
-            bucket: &storage.bucket,
-            endpoint: storage.endpoint.as_deref(),
-            region: &storage.region,
-            unsafe_public_advertise: command.unsafe_public_advertise,
-        },
+    let bucket = if command.local {
+        crate::dev::running_bucket(&project.config)?
+    } else {
+        let storage = command.fleet.resolve("celld d1")?;
+        crate::fleet::bucket_client(
+            &storage.bucket,
+            storage.endpoint.as_deref(),
+            &storage.region,
+        )?
+    };
+    let database = Reachable::from_bucket(
+        &bucket,
+        command.unsafe_public_advertise,
         Subject {
             noun: "database",
             source: "d1",
@@ -123,7 +132,14 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
         scope,
         None,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if command.local {
+            error.context("reach local D1 (start `celld dev` for this project first)")
+        } else {
+            error
+        }
+    })?;
 
     let mut out = Output::new(if command.json {
         Format::Json
@@ -422,6 +438,7 @@ struct Command {
     database: String,
     project: Option<PathBuf>,
     fleet: FleetFlags,
+    local: bool,
     json: bool,
     unsafe_public_advertise: bool,
 }
@@ -458,17 +475,21 @@ impl Command {
         let mut file = None;
         let mut project = None;
         let mut fleet = FleetFlags::default();
+        let mut local = false;
         let mut json = false;
         let mut unsafe_public_advertise = false;
         while let Some(argument) = arguments.next() {
             let mut value = |flag: &str| {
                 arguments
                     .next()
+                    // A missing value must never consume the local-only guard.
+                    .filter(|value| value != "--local")
                     .ok_or_else(|| anyhow!("{flag} requires a value"))
             };
             match argument.as_str() {
                 "--command" => sql = Some(value("--command")?),
                 "--file" => file = Some(PathBuf::from(value("--file")?)),
+                "--local" => local = true,
                 "--json" => json = true,
                 "--unsafe-public-advertise" => unsafe_public_advertise = true,
                 "--help" | "-h" => return Ok(None),
@@ -505,13 +526,20 @@ impl Command {
                 Action::Execute { command: sql, file }
             }
         };
+        if local
+            && (fleet.bucket.is_some()
+                || fleet.endpoint.is_some()
+                || fleet.region.is_some()
+                || unsafe_public_advertise)
+        {
+            bail!("--local cannot be combined with fleet options");
+        }
         Ok(Some(Self {
+            local,
             action,
             database,
             project,
-            // Resolution is deferred to `run`, so the missing-bucket message
-            // is the one every command shares.
-            fleet: fleet.with_environment(),
+            fleet,
             json,
             unsafe_public_advertise,
         }))
@@ -523,16 +551,16 @@ pub fn print_help() {
         r#"celld d1 — run SQL and migrations against a deployed D1 database
 
 USAGE:
-  celld d1 execute DATABASE (--command SQL | --file PATH) [PROJECT] --bucket NAME
-  celld d1 migrations apply DATABASE [PROJECT] --bucket NAME
-  celld d1 migrations list  DATABASE [PROJECT] --bucket NAME
+  celld d1 execute DATABASE (--command SQL | --file PATH) [PROJECT] (--local | --bucket NAME)
+  celld d1 migrations apply DATABASE [PROJECT] (--local | --bucket NAME)
+  celld d1 migrations list  DATABASE [PROJECT] (--local | --bucket NAME)
 
 DATABASE is a `database_name` the project declares in `d1_databases`. PROJECT
 is the directory holding wrangler.jsonc, and defaults to the working directory.
 The `database_id` is the stable database identity when the declaration has one.
 Otherwise, celld uses the `database_name` as the identity.
 
-celld d1 needs a running fleet. It finds a node through the bucket's node
+Without --local, celld d1 needs a running fleet. It finds a node through the bucket's node
 leases and sends the SQL to that node, which forwards it to the node that owns
 the database. It signs each request with the fleet's shared secret, which it
 reads from the bucket, so it needs the same bucket credentials celld deploy
@@ -550,6 +578,7 @@ bookkeeping table. celld records applied migrations in that table
 carries only result rows. Pass --json for one JSON object per row.
 
 OPTIONS:
+  --local             Use this project's running celld dev instead of a fleet
   --command SQL       SQL to run; several statements are permitted
   --file PATH         Read the SQL from a file instead
   --json              Print one JSON object per row instead of a table
@@ -559,4 +588,57 @@ OPTIONS:
   -h, --help          Show this help"#
     );
     let _ = Output::new(Format::Text).help(&text);
+}
+
+#[test]
+fn local_d1_refuses_explicit_fleet_settings() {
+    let parse = |args: &str| Command::parse(args.split_whitespace().map(String::from).collect());
+    let local = "execute guestbook --local --command SELECT";
+    assert!(matches!(parse(local), Ok(Some(command)) if command.local));
+    for flags in [
+        "--bucket demo",
+        "--endpoint localhost",
+        "--region local",
+        "--unsafe-public-advertise",
+    ] {
+        assert!(parse(&format!("{local} {flags}")).is_err());
+    }
+}
+
+#[test]
+fn missing_value_cannot_swallow_local() {
+    for flag in ["--command", "--file", "--bucket", "--endpoint", "--region"] {
+        let args = [
+            "execute",
+            "guestbook",
+            flag,
+            "--local",
+            "--command",
+            "SELECT 1",
+        ];
+        assert!(Command::parse(args.into_iter().map(String::from).collect()).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_migrations_follow_the_dev_config() -> anyhow::Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    for name in ["link", "real"] {
+        let migrations = dir.path().join(name).join("migrations");
+        fs::create_dir_all(&migrations)?;
+        fs::write(migrations.join(format!("0001_{name}.sql")), "SELECT 1;")?;
+    }
+    let config = dir.path().join("real/wrangler.json");
+    fs::write(
+        &config,
+        r#"{"name":"worker","d1_databases":[{"binding":"DB","database_name":"guestbook"}]}"#,
+    )?;
+    let link = dir.path().join("link/wrangler.json");
+    std::os::unix::fs::symlink(config, &link)?;
+    let project = crate::deploy::read_d1_config(crate::dev::resolve_config(Some(link))?)?;
+    let migrations = read_migrations(&project.databases[0].migrations_dir)?;
+    assert_eq!(migrations[0].name, "0001_real.sql");
+    Ok(())
 }

@@ -208,6 +208,7 @@ internal hyphens. It cannot start or end with a hyphen.
 The accepted top-level keys:
 
 - `$schema`, `name`, `main`, and `no_bundle`
+- `workers_dev` and `preview_urls` only when set to `false`
 - `compatibility_date` and `compatibility_flags`
 - `durable_objects` and `migrations`
 - `assets`, `services`, `triggers`, and `vars`
