@@ -71,13 +71,29 @@ impl Reachable {
         name: Option<&str>,
     ) -> anyhow::Result<Self> {
         let bucket = crate::fleet::bucket_client(fleet.bucket, fleet.endpoint, fleet.region)?;
-        let nodes = live_nodes(&bucket, fleet.unsafe_public_advertise, subject.source).await?;
+        Self::from_bucket(&bucket, fleet.unsafe_public_advertise, subject, scope, name).await
+    }
+
+    pub(crate) async fn from_bucket(
+        bucket: &Bucket,
+        unsafe_public_advertise: bool,
+        subject: Subject,
+        scope: String,
+        name: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let nodes = live_nodes(bucket, unsafe_public_advertise, subject.source).await?;
         // The same secret and the same source shape `celld diagnose` uses.
         let auth = crate::peer_auth::PeerAuth::new(
-            crate::peer_auth::load_existing(&bucket).await?,
+            crate::peer_auth::load_existing(bucket).await?,
             subject.source,
         )?;
-        let http = reqwest::Client::builder()
+        let mut client = reqwest::Client::builder();
+        if matches!(bucket.backend(), crate::bucket::StorageBackend::Local) {
+            client = client
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none());
+        }
+        let http = client
             .connect_timeout(Duration::from_secs(5))
             // A migration on a large table is not a diagnostic ping, so this
             // budget is the handler budget's order rather than the probe's.
@@ -222,6 +238,11 @@ async fn live_nodes(
                 continue;
             }
         };
+        if matches!(bucket.backend(), crate::bucket::StorageBackend::Local)
+            && !matches!(&advertise, crate::startup::Advertise::Addr(addr) if addr.ip().is_loopback())
+        {
+            bail!("local dev requires a loopback node address");
+        }
         if advertise.is_public_ip() && !unsafe_public_advertise {
             refused.push(format!(
                 "{node}: public advertise address {}; use a private overlay or \

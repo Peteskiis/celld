@@ -26,11 +26,26 @@ use tokio::sync::{mpsc, oneshot};
 pub const DEFAULT_PORT: u16 = 9876;
 const BUCKET: &str = "celld-dev";
 
-/// The narrow bridge used by the supervised binary process. The public fleet
-/// parser never receives this path, so no regular subcommand can select it.
+/// Open the local object store shared by the supervisor and its node.
 #[doc(hidden)]
 pub fn open_local_bucket(database: &Path) -> anyhow::Result<Bucket> {
     Bucket::open_dev(database)
+}
+
+const STORE_FILE: &str = "objects.sqlite3";
+
+#[allow(clippy::disallowed_methods)] // Resolve the same project as the dev supervisor.
+pub(crate) fn running_bucket(config: &Path) -> anyhow::Result<Bucket> {
+    let config = std::fs::canonicalize(config)?;
+    let project = config.parent().context("missing project directory")?;
+    let database = DevState::for_project(project).path().join(STORE_FILE);
+    if !database.is_file() {
+        bail!(
+            "no local state for {}; start `celld dev` first",
+            project.display()
+        );
+    }
+    open_local_bucket(&database)
 }
 
 #[derive(Debug)]
@@ -476,7 +491,7 @@ async fn open_store(state: &Path, console: &Console) -> anyhow::Result<Store> {
     console.progress("opening the local storage");
     let database = std::fs::canonicalize(state)
         .context("resolve the local state directory")?
-        .join("objects.sqlite3");
+        .join(STORE_FILE);
     let bucket = open_local_bucket(&database)?;
     fleet::validate_bucket(&bucket).await?;
     bucket.probe_cas().await?;
