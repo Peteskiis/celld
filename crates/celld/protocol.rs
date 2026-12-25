@@ -334,7 +334,7 @@ pub struct ModuleRef {
     /// the managed control plane before full module digests were introduced.
     pub sha256: String,
     /// Absent means UTF-8 source: the main module is ESM, siblings become
-    /// text modules. `wasm` bytes become a module whose default export is a
+    /// text modules. `esmodule` loads a sibling as JavaScript. `wasm` bytes become a module whose default export is a
     /// compiled `WebAssembly.Module` (Wrangler's `CompiledWasm` rule).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<ModuleKind>,
@@ -373,6 +373,7 @@ impl ModuleRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModuleKind {
+    EsModule,
     Wasm,
 }
 
