@@ -853,7 +853,7 @@ impl RuntimeManager {
         // After the install, never before: retiring walks every pool of the
         // previous generation and this must not hold the generation lock,
         // which every request reads.
-        previous.retire();
+        previous.retire(&next);
         next
     }
 
@@ -1255,6 +1255,7 @@ impl RuntimeManager {
         let config = generation
             .cell_config(class)
             .ok_or_else(|| anyhow!("no Worker exports Durable Object class {class}"))?;
+        let cell_generation = config.generation;
         // The object's `running` is read synchronously, so the engine
         // answers it here, before the object exists. A container a previous
         // activation on this node left running is adopted by name.
@@ -1343,7 +1344,7 @@ impl RuntimeManager {
                 cell.clone(),
                 CellHandle {
                     epoch,
-                    generation: generation.id,
+                    generation: cell_generation,
                     startup_us,
                     residency,
                     alarm,
@@ -1354,7 +1355,7 @@ impl RuntimeManager {
                     }),
                 },
             );
-            Ok((placed_in, generation.id))
+            Ok((placed_in, cell_generation))
         }
     }
 
