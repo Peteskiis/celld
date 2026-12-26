@@ -149,9 +149,14 @@ impl DeploymentGraph {
                     if target == primary_script || loaded_scripts.contains_key(&target) {
                         continue;
                     }
-                    let loaded = fleet::load_named_worker(bucket, &target, node.clone())
-                        .await
-                        .with_context(|| format!("load service binding target {target}"))?;
+                    let loaded = match primary.service_versions.get(&target) {
+                        Some(version) => {
+                            fleet::load_service_version(bucket, &target, version, node.clone())
+                                .await
+                        }
+                        None => fleet::load_named_worker(bucket, &target, node.clone()).await,
+                    }
+                    .with_context(|| format!("load service binding target {target}"))?;
                     if loaded.script_name != target {
                         anyhow::bail!(
                             "service pointer {target} resolved script {}",

@@ -700,6 +700,30 @@ pub async fn load_named_worker(
     load_worker_from_pointer(bucket, &format!("deploy/{script}/current.json"), node).await
 }
 
+pub(crate) async fn load_service_version(
+    bucket: &Bucket,
+    script: &str,
+    version: &str,
+    node: String,
+) -> anyhow::Result<LoadedDeployment> {
+    anyhow::ensure!(
+        !script.is_empty()
+            && script
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && version.len() == 16
+            && version.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid pinned service identity"
+    );
+    let pointer = DeployPointer {
+        script_name: Some(script.to_string()),
+        version: version.to_string(),
+        prefix: format!("deploy/{script}/{version}"),
+        rollout: Rollout { percent: 100 },
+    };
+    load_worker_at_pointer(bucket, pointer, CURRENT_POINTER_KEY, node).await
+}
+
 pub async fn load_queue_consumer_attachment(
     bucket: &Bucket,
     queue: &str,
@@ -816,6 +840,12 @@ async fn load_worker_at_pointer(
     for (module, bytes) in fetched {
         let entry = match module.kind {
             Some(ModuleKind::Wasm) => (module.name.clone(), ModuleSource::Wasm(bytes)),
+            Some(ModuleKind::EsModule) => (
+                module.name.clone(),
+                ModuleSource::EsModule(
+                    String::from_utf8(bytes.into()).context("deployment module is not UTF-8")?,
+                ),
+            ),
             None => (
                 format!("./{}", module.name),
                 ModuleSource::Text(
@@ -930,7 +960,15 @@ async fn load_worker_at_pointer(
     let crons = manifest.crons.clone();
     let containers = manifest.containers.clone();
     let fence_image = manifest.fence_image.clone();
+    let service_versions = manifest
+        .raw_metadata
+        .get("service_versions")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .context("decode pinned service versions")?
+        .unwrap_or_default();
     Ok(LoadedDeployment {
+        service_versions,
         options: WorkerConfigOptions {
             src,
             script_name: script_name.clone(),
@@ -961,6 +999,8 @@ async fn load_worker_at_pointer(
 }
 
 pub struct LoadedDeployment {
+    /// Exact versions chosen by the primary deployment for its service graph.
+    pub service_versions: std::collections::BTreeMap<String, String>,
     pub options: WorkerConfigOptions,
     pub script_name: String,
     pub version: String,

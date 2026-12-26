@@ -4049,6 +4049,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         .collect(),
                     assets: None,
                     services: Vec::new(),
+                    service_versions: Default::default(),
                     crons,
                     containers: Vec::new(),
                     fence_image: None,

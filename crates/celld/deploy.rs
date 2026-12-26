@@ -880,7 +880,9 @@ async fn ensure_image_tar(bucket: &Bucket, image: &str) -> anyhow::Result<()> {
     bucket.put(&key, output.stdout).await
 }
 
-pub async fn write(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
+/// Upload a version without selecting it for ingress or named service bindings.
+/// Queue consumer attachments have their own publication protocol.
+pub async fn upload(bucket: &Bucket, built: &Built) -> anyhow::Result<DeployPointer> {
     // Read every attachment before uploading immutable deployment objects.
     // A competing consumer is a deploy refusal, so it must not leave a new
     // version in the bucket that an operator can mistake for a published one.
@@ -929,12 +931,16 @@ pub async fn write(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
     // without tearing this queue-to-consumer relationship.
     publish_queue_attachments(bucket, &built.manifest, &built.prefix, queue_attachments).await?;
 
-    let pointer = DeployPointer {
+    Ok(DeployPointer {
         script_name: Some(built.script_name.clone()),
         version: built.version.clone(),
         prefix: built.prefix.clone(),
         rollout: Rollout { percent: 100 },
-    };
+    })
+}
+
+pub async fn write(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
+    let pointer = upload(bucket, built).await?;
     let encoded = serde_json::to_vec_pretty(&pointer)?;
     // The named pointer resolves service-binding components; the fleet-wide
     // one is the sole application selector, so it moves last. A concurrent
