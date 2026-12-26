@@ -806,7 +806,7 @@ pub struct State {
     /// `Event::GenerationChanged`. Zero before any announcement, when no cell
     /// is stale.
     current_generation: u64,
-    retained_classes: BTreeMap<String, u64>,
+    class_generations: BTreeMap<String, u64>,
     /// When the current generation was announced, on the monotonic clock.
     /// The maximum age counts from here.
     generation_changed_mono_ms: u64,
@@ -855,7 +855,7 @@ impl State {
             releasing_cells: BTreeSet::new(),
             adopting_cells: BTreeSet::new(),
             current_generation: 0,
-            retained_classes: BTreeMap::new(),
+            class_generations: BTreeMap::new(),
             generation_changed_mono_ms: 0,
             swap_max_age_ms: 0,
             swap_eager_classes: BTreeSet::new(),
@@ -5146,11 +5146,12 @@ impl State {
                 // claim epoch+1 before reusing the preserved SQLite image.
                 self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
             }
-            // The node began leaving while the cell was between isolates.
+            // A removed class has no replacement isolate. The same holds
+            // when the node began leaving between isolates.
             // Started again it would only be one more resident for the
             // drain to evict; dormant, the drain releases its record like
             // any other.
-            StopCause::Swap if self.draining => {
+            StopCause::Swap if self.draining || self.class_removed(&id) => {
                 set_phase(&mut self.occupied, &mut cell, Phase::Dormant { epoch });
                 self.finish_requests(&id, &mut cell, Err(RequestError::PublishFailed), effects);
             }
@@ -5243,17 +5244,37 @@ impl State {
         &mut self,
         generation: u64,
         max_age_ms: u64,
-        retained_classes: Vec<(String, u64)>,
+        class_generations: Vec<(String, u64)>,
         eager_classes: &[String],
+        effects: &mut Vec<Effect>,
     ) {
         if generation <= self.current_generation {
             return;
         }
         self.current_generation = generation;
-        self.retained_classes = retained_classes.into_iter().collect();
+        self.class_generations = class_generations.into_iter().collect();
         self.generation_changed_mono_ms = self.now_mono_ms;
         self.swap_max_age_ms = max_age_ms;
         self.swap_eager_classes = eager_classes.iter().cloned().collect();
+
+        // Hibernating sockets can outlive a resident runtime, so waiting for
+        // the swap pump alone would leave them connected to a missing class.
+        for (id, cell) in &self.cells {
+            if !cell.websockets.is_empty() && self.class_removed(id) {
+                effects.push(Effect::CancelCellActivity {
+                    cell: id.clone(),
+                    requests: Vec::new(),
+                    websockets: cell.websockets.keys().copied().collect(),
+                    alarm: None,
+                    keep_hibernatable: false,
+                });
+            }
+        }
+    }
+
+    fn class_removed(&self, id: &str) -> bool {
+        id.split_once(':')
+            .is_some_and(|(class, _)| !self.class_generations.contains_key(class))
     }
 
     /// Whether this cell's class was named eager by the last announcement, so
@@ -5327,7 +5348,7 @@ impl State {
                     && cell.releasing.is_none()
                     && cell.generation
                         < id.split_once(':')
-                            .and_then(|(class, _)| self.retained_classes.get(class))
+                            .and_then(|(class, _)| self.class_generations.get(class))
                             .copied()
                             .unwrap_or(current)
             })
@@ -5349,7 +5370,7 @@ impl State {
             .collect();
         for id in nominated {
             if !self.swap_safe_point(&id) {
-                let eager = self.swap_is_eager(&id);
+                let eager = self.class_removed(&id) || self.swap_is_eager(&id);
                 let cell = self.cells.get(&id).expect("nominated cell listed above");
                 let alarm = match cell.alarm {
                     Some(AlarmState::Firing { op, .. }) => Some(op),
@@ -6909,10 +6930,16 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::GenerationChanged {
             generation,
             max_age_ms,
-            retained_classes,
+            class_generations,
             eager_classes,
             ..
-        } => state.generation_changed(generation, max_age_ms, retained_classes, &eager_classes),
+        } => state.generation_changed(
+            generation,
+            max_age_ms,
+            class_generations,
+            &eager_classes,
+            &mut effects,
+        ),
         Event::Published { op, result } => state.published(op, result, &mut effects),
         Event::DurabilityChecked { op, result } => state.durability_checked(
             op,
