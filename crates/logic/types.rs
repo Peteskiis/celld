@@ -822,6 +822,7 @@ pub enum Event {
         generation: u64,
         now_mono_ms: u64,
         max_age_ms: u64,
+        retained_classes: Vec<(String, u64)>,
         eager_classes: Vec<String>,
     },
     Published {

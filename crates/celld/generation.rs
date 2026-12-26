@@ -284,6 +284,8 @@ pub struct GenerationOptions {
 /// the application handle. They are private and reached through
 /// `RuntimeManager`, which hands out this struct only as a snapshot.
 pub struct Generation {
+    pinned_leaves: HashMap<String, (String, Arc<WorkerConfig>)>,
+    retired: std::sync::OnceLock<Vec<Arc<crate::pool::Pool>>>,
     pub(crate) id: GenerationId,
     pub(crate) version: String,
     pub(crate) prefix: String,
@@ -386,25 +388,42 @@ impl Generation {
         self.default_do_class.as_deref()
     }
 
-    /// Stop every isolate of this generation from taking new work. Stateless
-    /// isolates free as their affiliations drop; cell isolates free as their
-    /// cells move to a newer generation.
-    pub(crate) fn retire(&self) {
-        for service in self.services.values() {
-            service.isolates.retire_all();
-        }
-        for pool in self.cell_isolates.values() {
-            pool.retire_all();
-        }
+    /// A reused pool belongs to the successor. It must neither retire nor
+    /// keep this generation in the draining list.
+    pub(crate) fn retire(&self, next: &Self) {
+        self.retired.get_or_init(|| {
+            let mut retired = Vec::new();
+            for (script, service) in &self.services {
+                if next
+                    .services
+                    .get(script)
+                    .is_some_and(|s| Arc::ptr_eq(&service.isolates, &s.isolates))
+                {
+                    continue;
+                }
+                service.isolates.retire_all();
+                retired.push(service.isolates.clone());
+                if let Some(pool) = self.cell_isolates.get(script) {
+                    pool.retire_all();
+                    retired.push(pool.clone());
+                }
+            }
+            retired
+        });
     }
 
-    /// Whether every isolate of this generation has been freed, so the
-    /// generation itself can be dropped.
     pub(crate) fn is_drained(&self) -> bool {
-        self.services
-            .values()
-            .all(|service| service.isolates.is_drained())
-            && self.cell_isolates.values().all(|pool| pool.is_drained())
+        self.retired
+            .get()
+            .is_some_and(|pools| pools.iter().all(|pool| pool.is_drained()))
+    }
+
+    pub fn retained_classes(&self) -> Vec<(String, GenerationId)> {
+        self.cell_configs
+            .iter()
+            .filter(|(_, config)| config.generation != self.id)
+            .map(|(class, config)| (class.clone(), config.generation))
+            .collect()
     }
 
     /// One maintenance pass over the cell pools: retire and free every empty
@@ -469,6 +488,15 @@ impl Generation {
         id: GenerationId,
         graph: DeploymentGraph,
         options: GenerationOptions,
+    ) -> anyhow::Result<Self> {
+        Self::build_with_previous(id, graph, options, None)
+    }
+
+    pub fn build_with_previous(
+        id: GenerationId,
+        graph: DeploymentGraph,
+        options: GenerationOptions,
+        previous: Option<&Self>,
     ) -> anyhow::Result<Self> {
         let GenerationOptions { node, region } = options;
         let DeploymentGraph { primary, cohosted } = graph;
@@ -547,6 +575,9 @@ impl Generation {
         // scripts produce two distinct names and never reach this branch. If
         // one ever did, it would be a real collision and must still be refused.
         let mut cell_configs: HashMap<String, Arc<WorkerConfig>> = HashMap::new();
+        let pins = primary.service_versions.clone();
+        let mut pinned_leaves = HashMap::new();
+        let mut cell_isolates = HashMap::new();
         let mut service_pools = HashMap::new();
         let mut assets = HashMap::new();
         // Primary first: shared reserved classes retain the first script's
@@ -554,6 +585,26 @@ impl Generation {
         // bindings and runtime construction follow the same path for all scripts.
         for (index, deployment) in std::iter::once(primary).chain(cohosted).enumerate() {
             let is_primary = index == 0;
+            // A service binding or a shared runtime class could resolve
+            // against another graph. Only immutable, independent leaves
+            // can safely keep executing with their original generation.
+            let pinned = !is_primary
+                && pins.get(&deployment.script_name) == Some(&deployment.version)
+                && deployment.services.is_empty()
+                && deployment.assets.is_none()
+                && deployment.loader_bindings.is_empty()
+                && deployment.containers.is_empty()
+                && deployment.fence_image.is_none()
+                && deployment.crons.is_empty()
+                && queue_catalog.is_empty()
+                && deployment.options.queue_bindings.is_empty()
+                && deployment.options.workflow_bindings.is_empty()
+                && !deployment
+                    .options
+                    .do_classes
+                    .iter()
+                    .any(|class| crate::deploy::is_reserved_class(class));
+            let leaf_version = deployment.version.clone();
             let crate::fleet::LoadedDeployment {
                 options,
                 script_name: script,
@@ -572,21 +623,42 @@ impl Generation {
                 assets.insert(script.clone(), resolver);
             }
             let classes = options.do_classes.clone();
-            let config = Arc::new(
-                WorkerConfig::new(options)
-                    .with_services(services)
-                    .with_asset_binding(asset_binding)
-                    .with_loaders(loader_bindings)
-                    .with_queue_consumers(queue_catalog.clone())
-                    .with_crons(if is_primary { crons } else { Vec::new() })
-                    .with_containers(containers)
-                    .with_generation(id),
-            );
-            let pool = crate::runtime::StatelessRuntime::start(
-                config.clone(),
-                node.clone(),
-                region.clone(),
-            )?;
+            let retained = previous.filter(|old| {
+                pinned
+                    && old
+                        .pinned_leaves
+                        .get(&script)
+                        .is_some_and(|(v, _)| v == &leaf_version)
+            });
+            let (config, pool) = if let Some(old) = retained {
+                if let Some(pool) = old.cell_isolates(&script) {
+                    cell_isolates.insert(script.clone(), pool);
+                }
+                (
+                    old.pinned_leaves[&script].1.clone(),
+                    old.services[&script].clone(),
+                )
+            } else {
+                let config = Arc::new(
+                    WorkerConfig::new(options)
+                        .with_services(services)
+                        .with_asset_binding(asset_binding)
+                        .with_loaders(loader_bindings)
+                        .with_queue_consumers(queue_catalog.clone())
+                        .with_crons(if is_primary { crons } else { Vec::new() })
+                        .with_containers(containers)
+                        .with_generation(id),
+                );
+                let pool = crate::runtime::StatelessRuntime::start(
+                    config.clone(),
+                    node.clone(),
+                    region.clone(),
+                )?;
+                (config, pool)
+            };
+            if pinned {
+                pinned_leaves.insert(script.clone(), (leaf_version, config.clone()));
+            }
             if service_pools.insert(script.clone(), pool).is_some() {
                 return Err(anyhow!("duplicate co-hosted Worker script {script}"));
             }
@@ -608,16 +680,14 @@ impl Generation {
             }
         }
         let stateless = service_pools[&primary_script].clone();
-        let cell_isolates: HashMap<String, Arc<crate::pool::Pool>> = cell_configs
-            .values()
-            .map(|config| {
-                (
-                    config.script_name.clone(),
-                    crate::runtime::cell_pool(config.clone()),
-                )
-            })
-            .collect();
+        for config in cell_configs.values() {
+            cell_isolates
+                .entry(config.script_name.clone())
+                .or_insert_with(|| crate::runtime::cell_pool(config.clone()));
+        }
         Ok(Generation {
+            pinned_leaves,
+            retired: Default::default(),
             id,
             version,
             prefix,

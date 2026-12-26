@@ -477,6 +477,7 @@ pub enum Message {
     GenerationChanged {
         generation: crate::generation::GenerationId,
         max_age_ms: u64,
+        retained_classes: Vec<(String, u64)>,
         eager_classes: Vec<String>,
     },
     /// Graceful shutdown: release every owned cell's record so peers take
@@ -2850,12 +2851,14 @@ impl Actor {
             Message::GenerationChanged {
                 generation,
                 max_age_ms,
+                retained_classes,
                 eager_classes,
             } => self.drive(
                 Event::GenerationChanged {
                     generation,
                     now_mono_ms: crate::asyncrt::mono_ms(),
                     max_age_ms,
+                    retained_classes,
                     eager_classes,
                 },
                 out,

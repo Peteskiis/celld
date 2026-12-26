@@ -852,7 +852,10 @@ async fn adopt_deployment(
         region: region.to_string(),
     };
     // Building compiles every script, so it runs on a blocking thread.
-    let built = tokio::task::spawn_blocking(move || Generation::build(id, graph, options)).await;
+    let built = tokio::task::spawn_blocking(move || {
+        Generation::build_with_previous(id, graph, options, (!force).then_some(current.as_ref()))
+    })
+    .await;
     let generation = match built {
         Ok(Ok(generation)) => generation,
         Ok(Err(error)) => return failed(format!("{error:#}")),
@@ -865,6 +868,7 @@ async fn adopt_deployment(
     let _ = app.tx.send(Message::GenerationChanged {
         generation: adopted.id(),
         max_age_ms: celld::generation::max_age().as_millis() as u64,
+        retained_classes: adopted.retained_classes(),
         eager_classes: adopted.reserved_classes(),
     });
     spawn_cron_arm(app.clone());

@@ -806,6 +806,7 @@ pub struct State {
     /// `Event::GenerationChanged`. Zero before any announcement, when no cell
     /// is stale.
     current_generation: u64,
+    retained_classes: BTreeMap<String, u64>,
     /// When the current generation was announced, on the monotonic clock.
     /// The maximum age counts from here.
     generation_changed_mono_ms: u64,
@@ -854,6 +855,7 @@ impl State {
             releasing_cells: BTreeSet::new(),
             adopting_cells: BTreeSet::new(),
             current_generation: 0,
+            retained_classes: BTreeMap::new(),
             generation_changed_mono_ms: 0,
             swap_max_age_ms: 0,
             swap_eager_classes: BTreeSet::new(),
@@ -5237,11 +5239,18 @@ impl State {
     /// at once: the engine's reserved cells hold no application state worth
     /// waiting for, and the cron cell must run the new schedule before the
     /// adoption arms it.
-    fn generation_changed(&mut self, generation: u64, max_age_ms: u64, eager_classes: &[String]) {
+    fn generation_changed(
+        &mut self,
+        generation: u64,
+        max_age_ms: u64,
+        retained_classes: Vec<(String, u64)>,
+        eager_classes: &[String],
+    ) {
         if generation <= self.current_generation {
             return;
         }
         self.current_generation = generation;
+        self.retained_classes = retained_classes.into_iter().collect();
         self.generation_changed_mono_ms = self.now_mono_ms;
         self.swap_max_age_ms = max_age_ms;
         self.swap_eager_classes = eager_classes.iter().cloned().collect();
@@ -5311,12 +5320,16 @@ impl State {
         let stale: Vec<CellId> = self
             .cells
             .iter()
-            .filter(|(_, cell)| {
+            .filter(|(id, cell)| {
                 matches!(cell.phase, Phase::Resident { .. })
                     && !cell.swapping
                     && !cell.quiescing
                     && cell.releasing.is_none()
-                    && cell.generation != current
+                    && cell.generation
+                        < id.split_once(':')
+                            .and_then(|(class, _)| self.retained_classes.get(class))
+                            .copied()
+                            .unwrap_or(current)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -6896,9 +6909,10 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::GenerationChanged {
             generation,
             max_age_ms,
+            retained_classes,
             eager_classes,
             ..
-        } => state.generation_changed(generation, max_age_ms, &eager_classes),
+        } => state.generation_changed(generation, max_age_ms, retained_classes, &eager_classes),
         Event::Published { op, result } => state.published(op, result, &mut effects),
         Event::DurabilityChecked { op, result } => state.durability_checked(
             op,
