@@ -868,7 +868,7 @@ async fn adopt_deployment(
     let _ = app.tx.send(Message::GenerationChanged {
         generation: adopted.id(),
         max_age_ms: celld::generation::max_age().as_millis() as u64,
-        retained_classes: adopted.retained_classes(),
+        class_generations: adopted.class_generations(),
         eager_classes: adopted.reserved_classes(),
     });
     spawn_cron_arm(app.clone());

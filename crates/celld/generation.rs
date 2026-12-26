@@ -418,10 +418,9 @@ impl Generation {
             .is_some_and(|pools| pools.iter().all(|pool| pool.is_drained()))
     }
 
-    pub fn retained_classes(&self) -> Vec<(String, GenerationId)> {
+    pub fn class_generations(&self) -> Vec<(String, GenerationId)> {
         self.cell_configs
             .iter()
-            .filter(|(_, config)| config.generation != self.id)
             .map(|(class, config)| (class.clone(), config.generation))
             .collect()
     }
